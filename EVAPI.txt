@@ -1,0 +1,45 @@
+# ─────────────────────────────────────────────
+#  Variables d'environnement — NE PAS COMMITER
+# ─────────────────────────────────────────────
+
+# Environnement : local | development | staging | production
+# Hors local/development, SECRET_KEY faible → RuntimeError au démarrage
+ENVIRONMENT=local
+
+# SQLite (dev) ou PostgreSQL (prod / Docker)
+DATABASE_URL=sqlite:///./scanapi.db
+# DATABASE_URL=postgresql+psycopg2://evapi:evapi_secret@localhost:5432/evapi
+
+# JWT — openssl rand -hex 32
+SECRET_KEY=CHANGE_ME_IN_PRODUCTION_super_secret_key_32chars
+ALGORITHM=HS256
+ACCESS_TOKEN_EXPIRE_MINUTES=60
+
+# Serveur
+APP_ENV=development
+APP_HOST=0.0.0.0
+APP_PORT=8000
+DEBUG=true
+
+# CORS (CORS_ORIGINS prioritaire ; ALLOWED_ORIGINS rétrocompat)
+CORS_ORIGINS=http://localhost:5173,http://localhost:3000
+ALLOWED_ORIGINS=http://localhost:5173,http://localhost:3000
+
+# OWASP ZAP (daemon : zap.sh -daemon -port 8080 -config api.key=...)
+ZAP_API_URL=http://127.0.0.1:8080
+ZAP_API_KEY=
+ZAP_ENABLED=false
+
+# Ollama (IA)
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL=llama3
+AI_ENABLED=true
+
+# PDF
+PDF_ENABLED=true
+
+# n8n — http://localhost:5678 après docker compose up
+N8N_WEBHOOK_URL=http://localhost:5678/webhook-test/evapi-scan
+N8N_WEBHOOK_TIMEOUT_SECONDS=15
+N8N_API_KEY=change_me_n8n_secret_key
+N8N_DEFAULT_USER_EMAIL=demo@evapi.com
