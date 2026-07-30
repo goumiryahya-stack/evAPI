@@ -50,7 +50,7 @@ class StorageService:
     async def save_upload_file(self, upload_file: UploadFile, user_id: str) -> str:
         """
         Enregistre un fichier uploadé (ex: Swagger/OpenAPI) de manière sécurisée.
-        Renvoie le chemin relatif pour la base de données.
+        Renvoie le chemin absolu — revalidé par get_file_path() avant usage.
         """
         user_dir = self._get_user_directory(user_id, subfolder="uploads")
         

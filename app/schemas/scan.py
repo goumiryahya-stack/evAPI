@@ -139,6 +139,7 @@ class ScanResponse(BaseModel):
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
     owner_id: str
+    pdf_report_path: Optional[str] = None
 
     # Inclus seulement si le scan est terminé (lazily populated)
     vulnerabilities: list[VulnerabilityResponse] = []
