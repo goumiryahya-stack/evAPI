@@ -16,8 +16,10 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.deps import get_current_active_user
-from app.models.scan import Scan, ScanStatus, Vulnerability, SeverityLevel
+from app.models.scan import Scan, ScanStatus, SeverityLevel
 from app.models.user import User
+from app.repositories.scan_repository import ScanRepository
+from app.repositories.vulnerability_repository import VulnerabilityRepository
 from app.schemas.scan import ScanListItem, ScanResponse, VulnerabilityResponse, VulnerabilityListItem
 from app.services.report_export_service import (
     build_export_payload,
@@ -47,16 +49,8 @@ def list_reports(
     Retourne uniquement les scans avec status=COMPLETED.
     Triés par date de complétion décroissante (plus récent en premier).
     """
-    reports = (
-        db.query(Scan)
-        .filter(
-            Scan.owner_id == current_user.id,
-            Scan.status == ScanStatus.COMPLETED,
-        )
-        .order_by(Scan.completed_at.desc())
-        .offset(skip)
-        .limit(limit)
-        .all()
+    reports = ScanRepository(db).list_by_owner(
+        current_user.id, status=ScanStatus.COMPLETED, skip=skip, limit=limit
     )
     return [ScanListItem.model_validate(r) for r in reports]
 
@@ -95,12 +89,7 @@ def export_all_reports(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    scans = (
-        db.query(Scan)
-        .filter(Scan.owner_id == current_user.id, Scan.status == ScanStatus.COMPLETED)
-        .order_by(Scan.completed_at.desc())
-        .all()
-    )
+    scans = ScanRepository(db).list_completed_by_owner(current_user.id)
     payload = {
         "export_version": "1.0",
         "platform": PLATFORM,
@@ -207,14 +196,9 @@ def list_vulnerabilities(
     """
     scan = _get_completed_scan_or_404(scan_id, current_user.id, db)
 
-    query = db.query(Vulnerability).filter(Vulnerability.scan_id == scan.id)
-
-    if severity:
-        query = query.filter(Vulnerability.severity == severity)
-    if status_filter:
-        query = query.filter(Vulnerability.remediation_status == status_filter)
-
-    vulns = query.order_by(Vulnerability.severity).all()
+    vulns = VulnerabilityRepository(db).list_by_scan(
+        scan.id, severity=severity, remediation_status=status_filter
+    )
     return [VulnerabilityResponse.model_validate(v) for v in vulns]
 
 
@@ -238,24 +222,13 @@ def list_all_vulnerabilities(
     current_user: User = Depends(get_current_active_user),
 ):
     """Liste globale des vulnérabilités sur tous les scans de l'utilisateur."""
-    query = (
-        db.query(Vulnerability, Scan.target_url)
-        .join(Scan, Scan.id == Vulnerability.scan_id)
-        .filter(Scan.owner_id == current_user.id)
-    )
-
-    if severity:
-        query = query.filter(Vulnerability.severity == severity)
-    if status_filter:
-        query = query.filter(Vulnerability.remediation_status == status_filter)
-    if owasp:
-        query = query.filter(Vulnerability.owasp_category.ilike(f"%{owasp}%"))
-
-    rows = (
-        query.order_by(Vulnerability.created_at.desc())
-        .offset(skip)
-        .limit(limit)
-        .all()
+    rows = VulnerabilityRepository(db).list_for_owner(
+        current_user.id,
+        severity=severity,
+        remediation_status=status_filter,
+        owasp=owasp,
+        skip=skip,
+        limit=limit,
     )
 
     result = []
@@ -285,15 +258,8 @@ def update_vulnerability_status(
     via la jointure avec le scan (protection BOLA).
     """
     # Jointure pour vérifier la propriété (protection BOLA)
-    vuln = (
-        db.query(Vulnerability)
-        .join(Scan, Scan.id == Vulnerability.scan_id)
-        .filter(
-            Vulnerability.id == vuln_id,
-            Scan.owner_id == current_user.id,  # ← Protection BOLA
-        )
-        .first()
-    )
+    vulns = VulnerabilityRepository(db)
+    vuln = vulns.get_by_id_for_owner(vuln_id, current_user.id)
 
     if not vuln:
         raise HTTPException(
@@ -301,9 +267,7 @@ def update_vulnerability_status(
             detail="Vulnérabilité introuvable ou accès refusé",
         )
 
-    vuln.remediation_status = remediation_status
-    db.commit()
-    db.refresh(vuln)
+    vuln = vulns.update_remediation_status(vuln, remediation_status)
 
     return VulnerabilityResponse.model_validate(vuln)
 
@@ -312,15 +276,7 @@ def update_vulnerability_status(
 
 def _get_completed_scan_or_404(scan_id: str, owner_id: str, db: Session) -> Scan:
     """Récupère un scan terminé ou lève une 404."""
-    scan = (
-        db.query(Scan)
-        .filter(
-            Scan.id == scan_id,
-            Scan.owner_id == owner_id,
-            Scan.status == ScanStatus.COMPLETED,
-        )
-        .first()
-    )
+    scan = ScanRepository(db).get_completed_by_id_for_owner(scan_id, owner_id)
     if not scan:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

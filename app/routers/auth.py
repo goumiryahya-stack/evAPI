@@ -19,6 +19,7 @@ from app.core.database import get_db
 from app.core.security import hash_password, verify_password, create_access_token
 from app.deps import get_current_active_user
 from app.models.user import User
+from app.repositories.user_repository import UserRepository
 from app.schemas.scan import UserCreate, UserResponse, TokenResponse, LoginRequest
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -45,8 +46,10 @@ def register(user_data: UserCreate, db: Session = Depends(get_db)):
 
     Erreur 409 si l'email est déjà utilisé.
     """
+    users = UserRepository(db)
+
     # 1. Vérifier l'unicité de l'email
-    existing = db.query(User).filter(User.email == user_data.email).first()
+    existing = users.get_by_email(user_data.email)
     if existing:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -54,14 +57,11 @@ def register(user_data: UserCreate, db: Session = Depends(get_db)):
         )
 
     # 2. Créer l'utilisateur avec le mot de passe haché
-    new_user = User(
+    new_user = users.create(
         email=user_data.email,
         full_name=user_data.full_name,
         hashed_password=hash_password(user_data.password),
     )
-    db.add(new_user)
-    db.commit()
-    db.refresh(new_user)  # Recharge pour récupérer l'id généré en base
 
     # 3. Générer le token JWT (claim "sub" = email)
     token = create_access_token(data={"sub": new_user.email})
@@ -99,8 +99,10 @@ def login(credentials: LoginRequest, db: Session = Depends(get_db)):
     )
 
 
+    users = UserRepository(db)
+
     # 1. Chercher l'utilisateur
-    user = db.query(User).filter(User.email == credentials.email).first()
+    user = users.get_by_email(credentials.email)
     if not user:
         raise invalid_credentials
 
@@ -111,8 +113,7 @@ def login(credentials: LoginRequest, db: Session = Depends(get_db)):
     else:
         password_ok = credentials.password == stored
         if password_ok:
-            user.hashed_password = hash_password(credentials.password)
-            db.commit()
+            users.update_hashed_password(user, hash_password(credentials.password))
 
     if not password_ok:
         raise invalid_credentials

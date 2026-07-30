@@ -7,7 +7,7 @@ import os
 from app.core.database import get_db
 from app.deps import get_current_active_user
 from app.models.user import User
-from app.models.scan import Scan
+from app.repositories.scan_repository import ScanRepository
 from app.services.storage_service import storage_service
 
 router = APIRouter(prefix="/files", tags=["Files"])
@@ -61,7 +61,7 @@ def download_pdf_report(
     current_user: User = Depends(get_current_active_user),
 ):
     """Télécharge le rapport PDF généré après un scan terminé."""
-    scan = db.query(Scan).filter(Scan.id == scan_id, Scan.owner_id == current_user.id).first()
+    scan = ScanRepository(db).get_by_id_for_owner(scan_id, current_user.id)
     if not scan:
         raise HTTPException(status_code=404, detail="Scan introuvable ou accès refusé.")
 

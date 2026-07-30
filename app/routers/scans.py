@@ -26,6 +26,7 @@ from app.core.database import get_db
 from app.deps import get_current_active_user
 from app.models.scan import Scan, ScanStatus
 from app.models.user import User
+from app.repositories.scan_repository import ScanRepository
 from app.schemas.scan import (
     ScanCreate,
     ScanListItem,
@@ -67,7 +68,7 @@ def create_scan(
     └─────────────────────────────────────────────────────────────┘
     """
     # 1. Créer l'entrée Scan en base avec status=PENDING
-    new_scan = Scan(
+    new_scan = ScanRepository(db).create(
         target_url=scan_data.target_url,
         scan_type=scan_data.scan_type,
         status=ScanStatus.PENDING,
@@ -75,9 +76,6 @@ def create_scan(
         scan_logs=json.dumps(["Scan créé, en attente d'exécution..."]),
         owner_id=current_user.id,
     )
-    db.add(new_scan)
-    db.commit()
-    db.refresh(new_scan)
 
     # 2. Planifier le moteur de scan en arrière-plan
     # IMPORTANT : on passe l'ID (pas l'objet ORM) car la session DB
@@ -113,14 +111,7 @@ def list_scans(
     SÉCURITÉ : filtre obligatoire sur owner_id — un utilisateur ne voit
     que SES propres scans (principe du moindre privilège).
     """
-    scans = (
-        db.query(Scan)
-        .filter(Scan.owner_id == current_user.id)
-        .order_by(Scan.created_at.desc())
-        .offset(skip)
-        .limit(limit)
-        .all()
-    )
+    scans = ScanRepository(db).list_by_owner(current_user.id, skip=skip, limit=limit)
     return [ScanListItem.model_validate(s) for s in scans]
 
 
@@ -213,8 +204,7 @@ def cancel_scan(
             detail=f"Impossible d'annuler un scan avec le statut '{scan.status}'",
         )
 
-    scan.status = ScanStatus.CANCELLED
-    db.commit()
+    ScanRepository(db).cancel(scan)
     # HTTP 204 = No Content (succès sans corps de réponse)
 
 
@@ -240,14 +230,7 @@ def _get_scan_or_404(scan_id: str, owner_id: str, db: Session) -> Scan:
         GET /api/v1/scans/uuid-de-l-utilisateur-B/status
         → Fuite de données privées
     """
-    scan = (
-        db.query(Scan)
-        .filter(
-            Scan.id == scan_id,
-            Scan.owner_id == owner_id,  # ← Protection BOLA obligatoire
-        )
-        .first()
-    )
+    scan = ScanRepository(db).get_by_id_for_owner(scan_id, owner_id)
     if not scan:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

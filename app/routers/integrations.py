@@ -8,8 +8,9 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.models.scan import Scan, ScanStatus
-from app.models.user import User
+from app.models.scan import ScanStatus
+from app.repositories.scan_repository import ScanRepository
+from app.repositories.user_repository import UserRepository
 from app.schemas.scan import ScanStatusResponse
 from app.services.scan_engine import run_scan_in_background
 from app.services.n8n_service import notify_scan_event
@@ -51,7 +52,7 @@ async def n8n_trigger_scan(
     """
     import json
 
-    user = db.query(User).filter(User.email == settings.N8N_DEFAULT_USER_EMAIL).first()
+    user = UserRepository(db).get_by_email(settings.N8N_DEFAULT_USER_EMAIL)
     if not user:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -62,7 +63,7 @@ async def n8n_trigger_scan(
     from app.models.scan import ScanType
     st = ScanType(scan_type)
 
-    new_scan = Scan(
+    new_scan = ScanRepository(db).create(
         target_url=body.target_url.rstrip("/"),
         scan_type=st,
         status=ScanStatus.PENDING,
@@ -70,9 +71,6 @@ async def n8n_trigger_scan(
         scan_logs=json.dumps(["[n8n] Scan déclenché par workflow"]),
         owner_id=user.id,
     )
-    db.add(new_scan)
-    db.commit()
-    db.refresh(new_scan)
 
     background_tasks.add_task(run_scan_in_background, new_scan.id, body.selected_checks)
 

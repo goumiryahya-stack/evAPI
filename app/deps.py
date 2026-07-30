@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import decode_access_token
 from app.models.user import User
+from app.repositories.user_repository import UserRepository
 
 # ── OAuth2 Bearer Token ──────────────────────────────────────────────────────
 # tokenUrl indique à Swagger UI où envoyer les credentials pour le token.
@@ -55,7 +56,7 @@ def get_current_user(
         raise credentials_exception
 
     # Chercher l'utilisateur en base
-    user = db.query(User).filter(User.email == email).first()
+    user = UserRepository(db).get_by_email(email)
     if user is None:
         raise credentials_exception
 
