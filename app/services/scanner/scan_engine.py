@@ -24,15 +24,24 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.models.scan import Scan, ScanStatus, Vulnerability, Report, SeverityLevel
-from app.services.n8n_service import notify_scan_event
-from app.services.zap_service import ZapServiceError, run_full_scan
+from app.services.integrations.n8n_service import notify_scan_event
+from app.services.integrations.zap_service import ZapServiceError, run_full_scan
+from app.services.scanner.custom_checks.bola import check_bola
+from app.services.scanner.custom_checks.bfla_check import check_bfla
+from app.services.scanner.custom_checks.mass_assignment_check import check_mass_assignment
+from app.services.scanner.openapi_parser import OpenApiParserError, parse as parse_openapi_spec
 
 logger = logging.getLogger("evapi.scan_engine")
 
 
 # ── Point d'entrée appelé par BackgroundTasks ─────────────────────────────────
 
-def run_scan_in_background(scan_id: str, checks: list[str]) -> None:
+def run_scan_in_background(
+    scan_id: str,
+    checks: list[str],
+    openapi_spec_path: str | None = None,
+    auth: dict | None = None,
+) -> None:
     """
     Exécuté dans un thread de fond par FastAPI BackgroundTasks.
 
@@ -45,10 +54,18 @@ def run_scan_in_background(scan_id: str, checks: list[str]) -> None:
       3. Le moteur met à jour status/progress en base
       4. React poll GET /scans/{id}/status toutes les 2-3s
       5. Quand status=COMPLETED → React charge le rapport
+
+    Args:
+        openapi_spec_path: chemin d'une spec OpenAPI/Swagger déjà résolu et
+            validé (BOLA) par le router. Si fourni, le moteur teste chaque
+            endpoint de la spec au lieu de la seule target_url.
+        auth: {"token": ..., "role_name": ...} — identifiants d'un rôle
+            restreint sur l'API CIBLE (pas EvAPI). Si fourni, active les
+            checks BFLA (API5:2023) et Mass Assignment (API3:2023).
     """
     db = SessionLocal()
     try:
-        asyncio.run(_execute_scan(scan_id, checks, db))
+        asyncio.run(_execute_scan(scan_id, checks, db, openapi_spec_path, auth))
     except Exception as exc:
         _mark_scan_error(db, scan_id, str(exc))
         asyncio.run(notify_scan_event("scan.error", {"scan_id": scan_id, "error": str(exc)[:500]}))
@@ -58,7 +75,13 @@ def run_scan_in_background(scan_id: str, checks: list[str]) -> None:
 
 # ── Orchestrateur principal ───────────────────────────────────────────────────
 
-async def _execute_scan(scan_id: str, checks: list[str], db: Session) -> None:
+async def _execute_scan(
+    scan_id: str,
+    checks: list[str],
+    db: Session,
+    openapi_spec_path: str | None = None,
+    auth: dict | None = None,
+) -> None:
     """Orchestre toutes les phases du scan."""
     scan = db.query(Scan).filter(Scan.id == scan_id).first()
     if not scan:
@@ -82,34 +105,112 @@ async def _execute_scan(scan_id: str, checks: list[str], db: Session) -> None:
         if _is_cancelled(db, scan_id):
             return
 
-        # Phase 3 — Checks OWASP (progress, message, fonction)
-        owasp_pipeline = [
-            (12, "🔒 API7  — Vérification HTTPS",             _check_https),
-            (25, "🔑 API7  — En-têtes de sécurité HTTP",      _check_security_headers),
-            (40, "🌐 API7  — Test CORS",                       _check_cors),
-            (52, "🔐 API2  — Authentification manquante",      _check_auth),
-            (65, "⏱️  API4  — Rate limiting",                   _check_rate_limiting),
-            (76, "🔴 API1  — BOLA (accès objet non autorisé)", _check_bola),
-            (87, "💉 API8  — Injection SQL",                   _check_injection),
-            (94, "🤖 API6  — SSRF",                            _check_ssrf),
+        # Phase 2b — Résolution des endpoints à auditer (spec OpenAPI optionnelle)
+        targets = [scan.target_url]
+        if openapi_spec_path:
+            try:
+                endpoints = parse_openapi_spec(openapi_spec_path, fallback_base_url=scan.target_url)
+                if endpoints:
+                    targets = [e["url"] for e in endpoints]
+                    _append_log(
+                        db, scan,
+                        f"📋 {len(targets)} endpoint(s) extrait(s) de la spec OpenAPI.",
+                    )
+                    db.commit()
+            except OpenApiParserError as exc:
+                logger.warning("Spec OpenAPI ignorée [scan=%s] : %s", scan_id, exc)
+                _append_log(db, scan, f"⚠️ Spec OpenAPI ignorée ({exc}) — scan limité à l'URL racine.")
+                db.commit()
+
+        # Phase 3 — Checks OWASP (message, fonction) exécutés sur chaque endpoint cible
+        check_pipeline = [
+            ("🔒 API7  — Vérification HTTPS",             _check_https),
+            ("🔑 API7  — En-têtes de sécurité HTTP",      _check_security_headers),
+            ("🌐 API7  — Test CORS",                       _check_cors),
+            ("🔐 API2  — Authentification manquante",      _check_auth),
+            ("⏱️  API4  — Rate limiting",                   _check_rate_limiting),
+            ("🔴 API1  — BOLA (accès objet non autorisé)", check_bola),
+            ("💉 API8  — Injection SQL",                   _check_injection),
+            ("🤖 API6  — SSRF",                            _check_ssrf),
         ]
 
-        for progress, msg, fn in owasp_pipeline:
-            if _is_cancelled(db, scan_id):
-                return
-            _update_progress(db, scan, progress, msg)
-            result = await fn(scan.target_url)
-            if result:
-                findings.append(result)
-                _append_log(db, scan, f"⚠️  {result['title']}")
+        total_steps = len(targets) * len(check_pipeline)
+        step = 0
+        for target_url in targets:
+            for msg, fn in check_pipeline:
+                if _is_cancelled(db, scan_id):
+                    return
+                step += 1
+                progress = 10 + int(step / total_steps * 84)  # 10 → 94, réparti sur toutes les cibles
+                label = msg if len(targets) == 1 else f"{msg} [{target_url}]"
+                _update_progress(db, scan, progress, label)
+                result = await fn(target_url)
+                if result:
+                    findings.append(result)
+                    _append_log(db, scan, f"⚠️  {result['title']}")
+
+        # Phase 3c — Checks logique métier (BFLA, Mass Assignment) — nécessitent
+        # un token d'un rôle restreint sur l'API CIBLE, fourni par l'utilisateur.
+        if _is_cancelled(db, scan_id):
+            return
+        if auth and auth.get("token"):
+            _update_progress(db, scan, 95, "🔐 Checks logique métier (BFLA, Mass Assignment)...")
+            role_name = auth.get("role_name") or "user"
+
+            try:
+                bfla_findings = await check_bfla(scan.target_url, auth["token"], role_name)
+                for f in bfla_findings:
+                    findings.append({
+                        "owasp_category": "API5:2023",
+                        "title": "BFLA — Fonction privilégiée accessible à un rôle non autorisé",
+                        "severity": SeverityLevel.CRITICAL,
+                        "endpoint": f"{f.method} {f.path}",
+                        "description": f.description,
+                        "recommendation": "Vérifier le rôle/les permissions côté serveur pour chaque "
+                                           "fonction sensible, pas seulement la présence d'un token valide.",
+                        "http_snippet": f"{f.method} {scan.target_url}{f.path}\n"
+                                        f"Authorization: Bearer <token_{f.tested_role}>\n"
+                                        f"→ HTTP {f.status_code}",
+                    })
+                _append_log(db, scan, f"BFLA : {len(bfla_findings)} finding(s).")
+            except Exception as exc:
+                logger.warning("Check BFLA ignoré [scan=%s] : %s", scan_id, exc)
+                _append_log(db, scan, "Check BFLA ignoré (erreur).")
+
+            try:
+                ma_findings = await check_mass_assignment(scan.target_url, auth["token"])
+                for f in ma_findings:
+                    findings.append({
+                        "owasp_category": "API3:2023",
+                        "title": "Mass Assignment — champs privilégiés acceptés",
+                        "severity": SeverityLevel.HIGH,
+                        "endpoint": f"{f.method} {f.path}",
+                        "description": f.description,
+                        "recommendation": "Utiliser une liste blanche explicite des champs modifiables "
+                                           "(DTO dédié) plutôt que de désérialiser l'entrée directement "
+                                           "dans le modèle interne.",
+                        "http_snippet": f"{f.method} {scan.target_url}{f.path}\n"
+                                        f"→ champs acceptés : {', '.join(f.accepted_fields)}",
+                    })
+                _append_log(db, scan, f"Mass Assignment : {len(ma_findings)} finding(s).")
+            except Exception as exc:
+                logger.warning("Check Mass Assignment ignoré [scan=%s] : %s", scan_id, exc)
+                _append_log(db, scan, "Check Mass Assignment ignoré (erreur).")
+
+            db.commit()
+        else:
+            _append_log(db, scan, "Checks BFLA/Mass Assignment ignorés (pas d'identifiants).")
+            db.commit()
 
         # Phase 3b — OWASP ZAP (optionnel : ZAP_ENABLED ou check "zap")
         if _should_run_zap(checks):
             if _is_cancelled(db, scan_id):
                 return
-            _update_progress(db, scan, 95, "🕷️  OWASP ZAP — spider + scan actif...")
+            zap_msg = "🕷️  OWASP ZAP — import spec + spider + scan actif..." if openapi_spec_path \
+                else "🕷️  OWASP ZAP — spider + scan actif..."
+            _update_progress(db, scan, 96, zap_msg)
             try:
-                zap_alerts = await run_full_scan(scan.target_url)
+                zap_alerts = await run_full_scan(scan.target_url, openapi_spec_path=openapi_spec_path)
                 zap_findings = _map_zap_alerts_to_findings(zap_alerts)
                 findings.extend(zap_findings)
                 _append_log(
@@ -140,8 +241,8 @@ async def _execute_scan(scan_id: str, checks: list[str], db: Session) -> None:
         _append_log(db, scan, f"✅ Terminé — Score : {score}/100")
         db.commit()
 
-        # Post-traitement : IA, PDF, webhook n8n
-        from app.services.post_scan_tasks import run_post_scan_tasks
+        # Post-traitement : PDF, webhook n8n (l'IA est déclenchée côté n8n, pas ici)
+        from app.services.scanner.post_scan_tasks import run_post_scan_tasks
         await run_post_scan_tasks(scan_id)
 
     except ConnectionError as e:
@@ -292,28 +393,6 @@ async def _check_rate_limiting(url: str) -> dict | None:
                     "recommendation": "Implémenter un rate limit (ex: 100 req/min/IP). Retourner HTTP 429 avec Retry-After header.",
                     "http_snippet": f"GET {url} × 20\n→ Aucun HTTP 429 reçu",
                 }
-    except Exception:
-        pass
-    return None
-
-
-async def _check_bola(url: str) -> dict | None:
-    """API1 — BOLA : accès aux ressources d'autres utilisateurs via IDs."""
-    bola_paths = ["/api/v1/users/1", "/api/users/1", "/api/v1/orders/1", "/api/v1/accounts/1"]
-    try:
-        async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
-            for path in bola_paths:
-                r = await client.get(url.rstrip("/") + path)
-                if r.status_code == 200:
-                    return {
-                        "owasp_category": "API1:2023",
-                        "title": "BOLA — Accès non autorisé aux objets",
-                        "severity": SeverityLevel.CRITICAL,
-                        "endpoint": f"GET {path}",
-                        "description": f"{path} retourne HTTP 200 sans authentification. En changeant l'ID, un attaquant accède aux données de n'importe quel utilisateur.",
-                        "recommendation": "Valider côté serveur que l'utilisateur connecté est propriétaire de la ressource demandée. Ne pas exposer les IDs séquentiels.",
-                        "http_snippet": f"GET {url}{path}\nAuthorization: Bearer <token_user_A>\n→ HTTP 200 avec données user B",
-                    }
     except Exception:
         pass
     return None

@@ -12,8 +12,8 @@ from app.models.scan import ScanStatus
 from app.repositories.scan_repository import ScanRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.scan import ScanStatusResponse
-from app.services.scan_engine import run_scan_in_background
-from app.services.n8n_service import notify_scan_event
+from app.services.scanner.scan_engine import run_scan_in_background
+from app.services.integrations.n8n_service import notify_scan_event
 
 router = APIRouter(prefix="/integrations", tags=["Integrations"])
 

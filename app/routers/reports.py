@@ -21,7 +21,7 @@ from app.models.user import User
 from app.repositories.scan_repository import ScanRepository
 from app.repositories.vulnerability_repository import VulnerabilityRepository
 from app.schemas.scan import ScanListItem, ScanResponse, VulnerabilityResponse, VulnerabilityListItem
-from app.services.report_export_service import (
+from app.services.reports.report_export_service import (
     build_export_payload,
     payload_to_csv_bytes,
     payload_to_json_bytes,

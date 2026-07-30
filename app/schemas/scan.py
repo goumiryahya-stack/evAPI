@@ -23,6 +23,18 @@ from app.models.scan import ScanStatus, ScanType, SeverityLevel
 #  SCAN SCHEMAS
 # ═══════════════════════════════════════════════════════════════════════════════
 
+class ScanAuthConfig(BaseModel):
+    """
+    Identifiants d'un rôle à privilèges restreints sur l'API CIBLE (pas EvAPI).
+
+    Utilisés uniquement par les checks BFLA (API5:2023) et Mass Assignment
+    (API3:2023), qui ont besoin d'un token valide pour tester si ce rôle
+    accède à des fonctions ou des champs qui devraient lui être interdits.
+    """
+    token: str = Field(..., description="Bearer token du rôle faible sur l'API cible")
+    role_name: str = Field(default="user", description="Nom du rôle testé (ex: 'user')")
+
+
 class ScanCreate(BaseModel):
     """
     Données reçues du frontend React pour créer un nouveau scan.
@@ -43,6 +55,16 @@ class ScanCreate(BaseModel):
     selected_checks: list[str] = Field(
         default_factory=list,
         description="Liste des vérifications OWASP à effectuer",
+    )
+    # Chemin retourné par POST /files/upload-spec (internal_path) — si fourni,
+    # le moteur scanne tous les endpoints de la spec au lieu de la seule target_url.
+    openapi_spec_id: Optional[str] = Field(
+        default=None,
+        description="Identifiant (chemin) du fichier OpenAPI/Swagger importé via /files/upload-spec",
+    )
+    auth: Optional[ScanAuthConfig] = Field(
+        default=None,
+        description="Identifiants d'un rôle restreint sur l'API cible, pour les checks BFLA/Mass Assignment",
     )
 
     @field_validator("target_url")

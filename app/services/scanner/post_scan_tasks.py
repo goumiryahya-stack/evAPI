@@ -1,5 +1,9 @@
 """
-Tâches post-scan : IA (Ollama), PDF, notification n8n.
+Tâches post-scan : PDF, notification n8n.
+
+L'enrichissement IA (Ollama) n'est JAMAIS déclenché depuis le backend :
+il se fait exclusivement côté n8n (workflow webhook → Ollama → Slack/Jira),
+déclenché par la notification "scan.completed" envoyée plus bas.
 """
 
 from __future__ import annotations
@@ -12,13 +16,12 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import SessionLocal
 from app.models.scan import Scan, ScanStatus, Vulnerability
-from app.services.ai_service import ollama_service
-from app.services.n8n_service import (
+from app.services.integrations.n8n_service import (
     N8nServiceError,
     build_scan_complete_payload,
     send_scan_complete_webhook,
 )
-from app.services.pdf_service import generate_scan_pdf
+from app.services.reports.pdf_service import generate_scan_pdf
 
 logger = logging.getLogger("evapi.post_scan_tasks")
 
@@ -30,9 +33,6 @@ async def run_post_scan_tasks(scan_id: str) -> None:
         scan = db.query(Scan).filter(Scan.id == scan_id).first()
         if not scan or scan.status != ScanStatus.COMPLETED:
             return
-
-        if settings.AI_ENABLED:
-            await _enrich_with_ai(db, scan)
 
         if settings.PDF_ENABLED:
             rel_path = generate_scan_pdf(db, scan, scan.owner_id)
@@ -48,7 +48,7 @@ async def run_post_scan_tasks(scan_id: str) -> None:
         db.rollback()
         logger.error("Post-scan error [scan=%s] : %s", scan_id, exc)
         # Best-effort : notifier l'erreur sans faire échouer davantage
-        from app.services.n8n_service import notify_scan_event
+        from app.services.integrations.n8n_service import notify_scan_event
 
         await notify_scan_event(
             "scan.post_process_error",
@@ -92,41 +92,6 @@ async def _notify_n8n(db: Session, scan: Scan) -> None:
         logger.warning("Notification n8n ignoree [scan=%s] : %s", scan.id, exc)
         _append_log(db, scan, "Notification n8n echouee (scan conserve).")
         db.commit()
-
-
-async def _enrich_with_ai(db: Session, scan: Scan) -> None:
-    if not await ollama_service.is_available():
-        _append_log(db, scan, "Ollama indisponible — enrichissement IA ignore.")
-        return
-
-    vulns = db.query(Vulnerability).filter(Vulnerability.scan_id == scan.id).all()
-    findings = []
-    for v in vulns:
-        if not v.ai_recommendation and v.description:
-            rec = await ollama_service.generate_recommendation({
-                "title": v.title,
-                "description": v.description,
-                "owasp_category": v.owasp_category,
-                "severity": v.severity.value if hasattr(v.severity, "value") else str(v.severity),
-            })
-            if rec:
-                v.ai_recommendation = rec
-        findings.append({
-            "title": v.title,
-            "severity": v.severity.value if hasattr(v.severity, "value") else str(v.severity),
-            "owasp_category": v.owasp_category,
-        })
-
-    if scan.report and not scan.report.executive_summary:
-        summary = await ollama_service.generate_executive_summary({
-            "url": scan.target_url,
-            "score": scan.score,
-            "findings": findings,
-        })
-        if summary:
-            scan.report.executive_summary = summary
-
-    _append_log(db, scan, "Recommandations IA generees (Ollama).")
 
 
 def _append_log(db: Session, scan: Scan, message: str) -> None:

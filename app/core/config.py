@@ -53,11 +53,6 @@ class Settings(BaseSettings):
     ZAP_API_KEY: str = ""
     ZAP_ENABLED: bool = False  # True ou check "zap" dans selected_checks
 
-    # ── Ollama (IA locale) ────────────────────────
-    OLLAMA_BASE_URL: str = "http://localhost:11434"
-    OLLAMA_MODEL: str = "llama3"
-    AI_ENABLED: bool = True
-
     # ── PDF ─────────────────────────────────────
     PDF_ENABLED: bool = True
 

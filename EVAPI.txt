@@ -25,21 +25,21 @@ DEBUG=true
 CORS_ORIGINS=http://localhost:5173,http://localhost:3000
 ALLOWED_ORIGINS=http://localhost:5173,http://localhost:3000
 
-# OWASP ZAP (daemon : zap.sh -daemon -port 8080 -config api.key=...)
+# OWASP ZAP — pour activer :
+#   1. Démarrer le daemon : zap.sh -daemon -port 8080 -config api.key=<clé>
+#      (le daemon doit tourner sur la même machine que ce backend : l'import
+#      de spec OpenAPI lit le fichier localement côté ZAP, pas via HTTP)
+#   2. Renseigner ZAP_API_KEY avec la même clé que -config api.key=
+#   3. Passer ZAP_ENABLED=true (ou cocher "zap" dans selected_checks au lancement du scan)
 ZAP_API_URL=http://127.0.0.1:8080
 ZAP_API_KEY=
 ZAP_ENABLED=false
-
-# Ollama (IA)
-OLLAMA_BASE_URL=http://localhost:11434
-OLLAMA_MODEL=llama3
-AI_ENABLED=true
 
 # PDF
 PDF_ENABLED=true
 
 # n8n — http://localhost:5678 après docker compose up
-N8N_WEBHOOK_URL=http://localhost:5678/webhook-test/evapi-scan
+N8N_WEBHOOK_URL=http://localhost:5678/webhook/evapi-scan-complete
 N8N_WEBHOOK_TIMEOUT_SECONDS=15
 N8N_API_KEY=change_me_n8n_secret_key
 N8N_DEFAULT_USER_EMAIL=demo@evapi.com

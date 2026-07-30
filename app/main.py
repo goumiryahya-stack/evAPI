@@ -24,7 +24,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.config import DEFAULT_INSECURE_SECRET_KEY, get_settings
 from app.core.database import create_tables
-from app.routers import auth, scans, reports, dashboard, files, ai, integrations
+from app.routers import auth, scans, reports, dashboard, files, integrations
 
 logger = logging.getLogger("evapi.main")
 settings = get_settings()
@@ -72,8 +72,8 @@ API RESTful pour l'analyse automatisée de la sécurité des APIs selon l'**OWAS
 ### Fonctionnalités
 - Authentification JWT OAuth2
 - Scan asynchrone (checks OWASP + OWASP ZAP optionnel)
-- Rapports, PDF, enrichissement IA (Ollama)
-- Webhooks n8n (Slack / Jira)
+- Rapports, PDF
+- Webhooks n8n (Slack / Jira) — l'enrichissement IA (Ollama) se fait côté n8n, jamais depuis ce backend
 
 ### Polling depuis React
 ```
@@ -104,7 +104,6 @@ app.include_router(reports.router, prefix=API_PREFIX)
 app.include_router(reports.vuln_router, prefix=API_PREFIX)
 app.include_router(dashboard.router, prefix=API_PREFIX)
 app.include_router(files.router, prefix=API_PREFIX)
-app.include_router(ai.router, prefix=API_PREFIX)
 app.include_router(integrations.router, prefix=API_PREFIX)
 
 

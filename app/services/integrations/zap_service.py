@@ -140,6 +140,27 @@ async def wait_for_active_scan_completion(
     )
 
 
+async def import_openapi_spec(client: httpx.AsyncClient, spec_path: str, target_url: str) -> None:
+    """
+    Importe une spec OpenAPI/Swagger dans ZAP avant le spider.
+
+    Sans ça, ZAP ne découvre les endpoints qu'en crawlant des liens HTML —
+    inefficace pour une API REST pure. En lui donnant la spec, il connaît
+    directement toutes les routes à tester.
+
+    Nécessite que le daemon ZAP tourne sur la même machine que le backend
+    (ou ait accès au même volume monté) : `/JSON/openapi/action/importFile/`
+    lit le fichier localement côté ZAP — ce n'est pas un upload HTTP.
+    Un échec ici n'empêche pas le scan ZAP : il retombera sur le spider seul.
+    """
+    await _zap_get(
+        client,
+        "/JSON/openapi/action/importFile/",
+        {"file": spec_path, "target": target_url},
+    )
+    logger.info("Spec OpenAPI importée dans ZAP [file=%s, target=%s]", spec_path, target_url)
+
+
 async def get_alerts(client: httpx.AsyncClient, target_url: str) -> list[dict]:
     """Récupère les alertes ZAP filtrées par baseurl."""
     data = await _zap_get(
@@ -152,12 +173,19 @@ async def get_alerts(client: httpx.AsyncClient, target_url: str) -> list[dict]:
     return alerts if isinstance(alerts, list) else []
 
 
-async def run_full_scan(target_url: str) -> list[dict]:
+async def run_full_scan(target_url: str, openapi_spec_path: str | None = None) -> list[dict]:
     """
-    Pipeline complet : spider → attente → scan actif → attente → alertes.
+    Pipeline complet : (import OpenAPI optionnel) → spider → attente →
+    scan actif → attente → alertes.
 
     Point d'entrée public pour scan_engine ou un router dédié.
     Utilise un seul AsyncClient (timeout 30s par requête).
+
+    Args:
+        openapi_spec_path: si fourni, importé dans ZAP avant le spider pour
+            qu'il connaisse tous les endpoints de la spec (voir
+            import_openapi_spec). Un échec d'import est journalisé et
+            n'interrompt pas le scan (ZAP retombe sur le spider seul).
     """
     settings = get_settings()
     base_url = settings.ZAP_API_URL.rstrip("/")
@@ -165,6 +193,12 @@ async def run_full_scan(target_url: str) -> list[dict]:
         base_url=base_url,
         timeout=REQUEST_TIMEOUT_SECONDS,
     ) as client:
+        if openapi_spec_path:
+            try:
+                await import_openapi_spec(client, openapi_spec_path, target_url)
+            except ZapServiceError as exc:
+                logger.warning("Import OpenAPI dans ZAP ignoré : %s", exc)
+
         spider_id = await start_spider(client, target_url)
         await wait_for_spider_completion(client, spider_id)
         scan_id = await start_active_scan(client, target_url)

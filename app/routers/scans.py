@@ -33,7 +33,8 @@ from app.schemas.scan import (
     ScanResponse,
     ScanStatusResponse,
 )
-from app.services.scan_engine import run_scan_in_background
+from app.services.reports.storage_service import storage_service
+from app.services.scanner.scan_engine import run_scan_in_background
 
 router = APIRouter(prefix="/scans", tags=["Scans"])
 
@@ -67,6 +68,14 @@ def create_scan(
     │  7. Quand status=COMPLETED → React navigue vers le rapport  │
     └─────────────────────────────────────────────────────────────┘
     """
+    # 0. Si une spec OpenAPI a été importée, résoudre son chemin réel et
+    #    vérifier qu'elle appartient bien à l'utilisateur courant (BOLA).
+    #    Erreur 403/404 immédiate si le fichier n'existe pas / n'est pas à lui.
+    openapi_spec_path = None
+    if scan_data.openapi_spec_id:
+        resolved = storage_service.get_file_path(scan_data.openapi_spec_id, str(current_user.id))
+        openapi_spec_path = str(resolved)
+
     # 1. Créer l'entrée Scan en base avec status=PENDING
     new_scan = ScanRepository(db).create(
         target_url=scan_data.target_url,
@@ -85,6 +94,8 @@ def create_scan(
         run_scan_in_background,
         scan_id=new_scan.id,
         checks=scan_data.selected_checks,
+        openapi_spec_path=openapi_spec_path,
+        auth=scan_data.auth.model_dump() if scan_data.auth else None,
     )
 
     # 3. Retourner immédiatement le scan_id pour que React puisse poller

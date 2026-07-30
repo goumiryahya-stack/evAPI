@@ -8,7 +8,7 @@ from app.core.database import get_db
 from app.deps import get_current_active_user
 from app.models.user import User
 from app.repositories.scan_repository import ScanRepository
-from app.services.storage_service import storage_service
+from app.services.reports.storage_service import storage_service
 
 router = APIRouter(prefix="/files", tags=["Files"])
 

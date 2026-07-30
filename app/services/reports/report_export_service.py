@@ -144,7 +144,7 @@ def import_report_from_payload(
         )
 
     if not score and vulns_data:
-        from app.services.scan_engine import _calculate_score
+        from app.services.scanner.scan_engine import _calculate_score
         findings = [{"severity": v.get("severity", SeverityLevel.INFO)} for v in vulns_data]
         scan.score = _calculate_score(findings)
     elif score is not None:
