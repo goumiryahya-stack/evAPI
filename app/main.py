@@ -24,6 +24,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.config import DEFAULT_INSECURE_SECRET_KEY, get_settings
 from app.core.database import create_tables
+from app.core.logging_config import configure_json_logging
 from app.routers import auth, scans, reports, dashboard, files, integrations
 
 logger = logging.getLogger("evapi.main")
@@ -38,6 +39,8 @@ async def lifespan(app: FastAPI):
     Code AVANT yield → exécuté au DÉMARRAGE
     Code APRÈS yield  → exécuté à l'ARRÊT
     """
+    configure_json_logging()
+
     env = settings.effective_environment
     if (
         not settings.is_local_env

@@ -1,0 +1,173 @@
+"""
+Tests du router scans.py — guard anti-doublon (409 Conflict).
+
+Le moteur de scan réel (`run_scan_in_background`) est mocké : il ferait de
+vrais appels réseau et prendrait plusieurs secondes (pipeline OWASP complet,
+y compris le check rate-limit qui envoie 20 requêtes), ce qui n'a rien à
+voir avec ce qu'on teste ici (le comportement du endpoint POST /scans lui-même).
+"""
+
+import threading
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.core.database import Base, get_db
+from app.core.security import create_access_token, hash_password
+from app.main import app
+from app.models.scan import ScanStatus
+from app.models.user import User
+
+
+@pytest.fixture
+def db_session_factory(tmp_path):
+    # Fichier réel (pas ":memory:") : chaque thread ouvre sa propre connexion
+    # sqlite3 vers le même fichier, ce qu'une connexion ":memory:" partagée
+    # (via StaticPool) ne supporte pas de façon fiable sous accès concurrent
+    # réel — cause "bad parameter or other API misuse" côté driver.
+    db_path = tmp_path / "test_scans.db"
+    engine = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine)
+
+
+@pytest.fixture
+def client(db_session_factory, monkeypatch):
+    def override_get_db():
+        db = db_session_factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    # Le moteur réel ne doit pas tourner pendant ces tests (réseau, lenteur).
+    monkeypatch.setattr("app.routers.scans.run_scan_in_background", lambda **kwargs: None)
+
+    db = db_session_factory()
+    user = User(
+        email="scans-test@example.com",
+        hashed_password=hash_password("Test1234!"),
+        full_name="Test Scans",
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    token = create_access_token(data={"sub": user.email})
+    db.close()
+
+    test_client = TestClient(app)
+    test_client.headers.update({"Authorization": f"Bearer {token}"})
+
+    yield test_client
+
+    app.dependency_overrides.clear()
+
+
+def _scan_payload(target_url: str) -> dict:
+    return {"target_url": target_url, "scan_type": "quick", "selected_checks": []}
+
+
+def test_duplicate_scan_returns_409(client):
+    payload = _scan_payload("https://api.example.com")
+
+    first = client.post("/api/v1/scans", json=payload)
+    assert first.status_code == 202
+    first_id = first.json()["id"]
+
+    second = client.post("/api/v1/scans", json=payload)
+
+    assert second.status_code == 409
+    assert first_id in second.json()["detail"]
+
+
+def test_different_url_not_blocked(client):
+    client.post("/api/v1/scans", json=_scan_payload("https://a.example.com"))
+    second = client.post("/api/v1/scans", json=_scan_payload("https://b.example.com"))
+
+    assert second.status_code == 202
+
+
+def test_completed_scan_does_not_block_new_scan(client, db_session_factory):
+    payload = _scan_payload("https://completed.example.com")
+
+    first = client.post("/api/v1/scans", json=payload)
+    assert first.status_code == 202
+    scan_id = first.json()["id"]
+
+    # Simule la fin du scan (le moteur réel est mocké dans ces tests).
+    db = db_session_factory()
+    from app.models.scan import Scan
+    scan = db.query(Scan).filter(Scan.id == scan_id).first()
+    scan.status = ScanStatus.COMPLETED
+    db.commit()
+    db.close()
+
+    second = client.post("/api/v1/scans", json=payload)
+
+    assert second.status_code == 202
+
+
+def test_cancelled_scan_does_not_block_new_scan(client, db_session_factory):
+    payload = _scan_payload("https://cancelled.example.com")
+
+    first = client.post("/api/v1/scans", json=payload)
+    scan_id = first.json()["id"]
+
+    db = db_session_factory()
+    from app.models.scan import Scan
+    scan = db.query(Scan).filter(Scan.id == scan_id).first()
+    scan.status = ScanStatus.CANCELLED
+    db.commit()
+    db.close()
+
+    second = client.post("/api/v1/scans", json=payload)
+
+    assert second.status_code == 202
+
+
+@pytest.mark.xfail(
+    reason=(
+        "Limitation connue : le guard fait un check-then-act (SELECT puis "
+        "INSERT, sans verrou/contrainte DB). Sous vraie concurrence "
+        "(threads réels, pas juste asyncio), les deux requêtes passent "
+        "systématiquement la vérification avant que l'une des deux ne "
+        "commite — confirmé reproductible (3/3) en conditions réelles. "
+        "Fix propre : contrainte unique partielle en base "
+        "(owner_id, target_url) WHERE status IN ('pending','running'), "
+        "+ capture d'IntegrityError → 409. Non fait ici : hors périmètre "
+        "de la spec initiale (check-then-act simple), à confirmer avant "
+        "d'ajouter une migration."
+    ),
+    strict=False,
+)
+def test_concurrent_duplicate_requests_only_one_accepted(client):
+    """
+    Test d'intégration : deux requêtes envoyées quasi simultanément sur la
+    même URL. Documente une limitation réelle plutôt qu'une garantie —
+    voir la raison du xfail ci-dessus.
+    """
+    payload = _scan_payload("https://concurrent.example.com")
+    results = []
+
+    def _post():
+        results.append(client.post("/api/v1/scans", json=payload).status_code)
+
+    threads = [threading.Thread(target=_post) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sorted(results) == [202, 409], (
+        f"Attendu un seul 202 et un seul 409, obtenu : {results}. "
+        "Si les deux passent en 202, le check-then-act n'est pas race-safe "
+        "sous charge réelle (nécessiterait un verrou DB ou une contrainte "
+        "unique côté base)."
+    )

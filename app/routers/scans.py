@@ -68,7 +68,17 @@ def create_scan(
     │  7. Quand status=COMPLETED → React navigue vers le rapport  │
     └─────────────────────────────────────────────────────────────┘
     """
-    # 0. Si une spec OpenAPI a été importée, résoudre son chemin réel et
+    # 0. Anti-doublon : bloquer si un scan est déjà en cours (PENDING/RUNNING)
+    #    sur cette même URL pour cet utilisateur.
+    scan_repo = ScanRepository(db)
+    existing = scan_repo.get_active_by_owner_and_url(current_user.id, scan_data.target_url)
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Un scan est déjà en cours sur {scan_data.target_url} (id={existing.id})",
+        )
+
+    # 0b. Si une spec OpenAPI a été importée, résoudre son chemin réel et
     #    vérifier qu'elle appartient bien à l'utilisateur courant (BOLA).
     #    Erreur 403/404 immédiate si le fichier n'existe pas / n'est pas à lui.
     openapi_spec_path = None
@@ -77,7 +87,7 @@ def create_scan(
         openapi_spec_path = str(resolved)
 
     # 1. Créer l'entrée Scan en base avec status=PENDING
-    new_scan = ScanRepository(db).create(
+    new_scan = scan_repo.create(
         target_url=scan_data.target_url,
         scan_type=scan_data.scan_type,
         status=ScanStatus.PENDING,

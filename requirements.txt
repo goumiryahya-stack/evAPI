@@ -13,6 +13,7 @@ python-dotenv==1.0.1
 fpdf2>=2.7.9
 psycopg2-binary>=2.9.9
 pyyaml>=6.0.1
+python-json-logger==2.0.7
 
 # Tests
 pytest>=8.3.0

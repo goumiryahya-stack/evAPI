@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 
 from sqlalchemy.orm import Session
 
@@ -28,6 +29,7 @@ logger = logging.getLogger("evapi.post_scan_tasks")
 
 async def run_post_scan_tasks(scan_id: str) -> None:
     """Exécuté après la finalisation d'un scan (nouvelle session DB)."""
+    start = time.monotonic()
     db = SessionLocal()
     try:
         scan = db.query(Scan).filter(Scan.id == scan_id).first()
@@ -44,9 +46,25 @@ async def run_post_scan_tasks(scan_id: str) -> None:
         db.refresh(scan)
 
         await _notify_n8n(db, scan)
+
+        logger.info(
+            "Tâches post-scan terminées",
+            extra={
+                "scan_id": scan_id,
+                "action": "post_scan_tasks_complete",
+                "duration_ms": int((time.monotonic() - start) * 1000),
+            },
+        )
     except Exception as exc:
         db.rollback()
-        logger.error("Post-scan error [scan=%s] : %s", scan_id, exc)
+        logger.error(
+            "Post-scan error : %s", exc,
+            extra={
+                "scan_id": scan_id,
+                "action": "post_scan_tasks_failed",
+                "duration_ms": int((time.monotonic() - start) * 1000),
+            },
+        )
         # Best-effort : notifier l'erreur sans faire échouer davantage
         from app.services.integrations.n8n_service import notify_scan_event
 
@@ -60,6 +78,7 @@ async def run_post_scan_tasks(scan_id: str) -> None:
 
 async def _notify_n8n(db: Session, scan: Scan) -> None:
     """Envoie le webhook structuré ; un échec n8n ne casse pas le scan."""
+    start = time.monotonic()
     vulns = db.query(Vulnerability).filter(Vulnerability.scan_id == scan.id).all()
     vulnerabilities = [
         {
@@ -86,10 +105,25 @@ async def _notify_n8n(db: Session, scan: Scan) -> None:
 
     try:
         await send_scan_complete_webhook(payload)
+        logger.info(
+            "Notification n8n envoyée",
+            extra={
+                "scan_id": scan.id,
+                "action": "n8n_notify_complete",
+                "duration_ms": int((time.monotonic() - start) * 1000),
+            },
+        )
         _append_log(db, scan, "Notification n8n envoyee.")
         db.commit()
     except N8nServiceError as exc:
-        logger.warning("Notification n8n ignoree [scan=%s] : %s", scan.id, exc)
+        logger.warning(
+            "Notification n8n ignorée : %s", exc,
+            extra={
+                "scan_id": scan.id,
+                "action": "n8n_notify_failed",
+                "duration_ms": int((time.monotonic() - start) * 1000),
+            },
+        )
         _append_log(db, scan, "Notification n8n echouee (scan conserve).")
         db.commit()
 

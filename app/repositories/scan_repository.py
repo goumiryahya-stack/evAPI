@@ -44,6 +44,24 @@ class ScanRepository:
             .first()
         )
 
+    def get_active_by_owner_and_url(self, owner_id: str, target_url: str) -> Scan | None:
+        """
+        Scan PENDING ou RUNNING existant pour cette URL et cet utilisateur,
+        sinon None — utilisé pour bloquer les scans dupliqués (409 Conflict).
+
+        Un scan COMPLETED/CANCELLED/ERROR ne compte pas comme actif : seul
+        un scan qui tourne encore doit bloquer un nouveau lancement.
+        """
+        return (
+            self.db.query(Scan)
+            .filter(
+                Scan.owner_id == owner_id,
+                Scan.target_url == target_url,
+                Scan.status.in_([ScanStatus.PENDING, ScanStatus.RUNNING]),
+            )
+            .first()
+        )
+
     def list_by_owner(
         self,
         owner_id: str,

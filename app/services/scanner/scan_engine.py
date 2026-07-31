@@ -118,7 +118,10 @@ async def _execute_scan(
                     )
                     db.commit()
             except OpenApiParserError as exc:
-                logger.warning("Spec OpenAPI ignorée [scan=%s] : %s", scan_id, exc)
+                logger.warning(
+                    "Spec OpenAPI ignorée : %s", exc,
+                    extra={"scan_id": scan_id, "action": "openapi_spec_ignored", "duration_ms": None},
+                )
                 _append_log(db, scan, f"⚠️ Spec OpenAPI ignorée ({exc}) — scan limité à l'URL racine.")
                 db.commit()
 
@@ -174,7 +177,10 @@ async def _execute_scan(
                     })
                 _append_log(db, scan, f"BFLA : {len(bfla_findings)} finding(s).")
             except Exception as exc:
-                logger.warning("Check BFLA ignoré [scan=%s] : %s", scan_id, exc)
+                logger.warning(
+                    "Check BFLA ignoré : %s", exc,
+                    extra={"scan_id": scan_id, "action": "bfla_check_failed", "duration_ms": None},
+                )
                 _append_log(db, scan, "Check BFLA ignoré (erreur).")
 
             try:
@@ -194,7 +200,10 @@ async def _execute_scan(
                     })
                 _append_log(db, scan, f"Mass Assignment : {len(ma_findings)} finding(s).")
             except Exception as exc:
-                logger.warning("Check Mass Assignment ignoré [scan=%s] : %s", scan_id, exc)
+                logger.warning(
+                    "Check Mass Assignment ignoré : %s", exc,
+                    extra={"scan_id": scan_id, "action": "mass_assignment_check_failed", "duration_ms": None},
+                )
                 _append_log(db, scan, "Check Mass Assignment ignoré (erreur).")
 
             db.commit()
@@ -209,8 +218,11 @@ async def _execute_scan(
             zap_msg = "🕷️  OWASP ZAP — import spec + spider + scan actif..." if openapi_spec_path \
                 else "🕷️  OWASP ZAP — spider + scan actif..."
             _update_progress(db, scan, 96, zap_msg)
+            zap_start = time.monotonic()
             try:
-                zap_alerts = await run_full_scan(scan.target_url, openapi_spec_path=openapi_spec_path)
+                zap_alerts = await run_full_scan(
+                    scan.target_url, openapi_spec_path=openapi_spec_path, evapi_scan_id=scan_id,
+                )
                 zap_findings = _map_zap_alerts_to_findings(zap_alerts)
                 findings.extend(zap_findings)
                 _append_log(
@@ -221,7 +233,14 @@ async def _execute_scan(
                 )
             except ZapServiceError as zap_exc:
                 # ZAP indisponible ne doit pas faire échouer tout le scan OWASP maison
-                logger.warning("ZAP ignoré [scan=%s] : %s", scan_id, zap_exc)
+                logger.warning(
+                    "ZAP ignoré : %s", zap_exc,
+                    extra={
+                        "scan_id": scan_id,
+                        "action": "zap_scan_failed",
+                        "duration_ms": int((time.monotonic() - zap_start) * 1000),
+                    },
+                )
                 _append_log(db, scan, f"ZAP indisponible — ignoré : {zap_exc}")
 
         # Phase 4 — Score
