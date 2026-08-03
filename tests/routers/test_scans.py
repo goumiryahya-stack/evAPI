@@ -171,3 +171,59 @@ def test_concurrent_duplicate_requests_only_one_accepted(client):
         "sous charge réelle (nécessiterait un verrou DB ou une contrainte "
         "unique côté base)."
     )
+
+
+# ── GET /scans/{id}/executed-checks ────────────────────────────────────────────
+
+def test_executed_checks_empty_when_scan_never_reached_check_phase(client):
+    payload = _scan_payload("https://pending-checks.example.com")
+    scan_id = client.post("/api/v1/scans", json=payload).json()["id"]
+
+    response = client.get(f"/api/v1/scans/{scan_id}/executed-checks")
+
+    assert response.status_code == 200
+    assert response.json() == {"requested": [], "executed": [], "unavailable": []}
+
+
+def test_executed_checks_reflects_partial_selection_and_unavailable(client, db_session_factory):
+    payload = _scan_payload("https://checks-report.example.com")
+    scan_id = client.post("/api/v1/scans", json=payload).json()["id"]
+
+    # Simule ce que scan_engine.py écrirait réellement pour un scan qui a
+    # demandé un mélange de checks valides et d'un libellé sans implémentation.
+    import json as jsonlib
+    db = db_session_factory()
+    from app.models.scan import Scan
+    scan = db.query(Scan).filter(Scan.id == scan_id).first()
+    scan.checks_report = jsonlib.dumps({
+        "requested": ["HTTPS obligatoire", "CORS", "JWT mal configuré"],
+        "executed": ["HTTPS obligatoire", "CORS"],
+        "unavailable": ["JWT mal configuré"],
+    })
+    db.commit()
+    db.close()
+
+    response = client.get(f"/api/v1/scans/{scan_id}/executed-checks")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["requested"] == ["HTTPS obligatoire", "CORS", "JWT mal configuré"]
+    assert body["executed"] == ["HTTPS obligatoire", "CORS"]
+    assert body["unavailable"] == ["JWT mal configuré"]
+
+
+def test_executed_checks_404_for_other_users_scan(client, db_session_factory):
+    """BOLA : un scan d'un autre utilisateur ne doit pas être accessible."""
+    payload = _scan_payload("https://owned-by-someone-else.example.com")
+    scan_id = client.post("/api/v1/scans", json=payload).json()["id"]
+
+    db = db_session_factory()
+    from app.models.scan import Scan
+    scan = db.query(Scan).filter(Scan.id == scan_id).first()
+    scan.owner_id = "someone-else-entirely"
+    db.commit()
+    db.close()
+
+    response = client.get(f"/api/v1/scans/{scan_id}/executed-checks")
+
+    assert response.status_code == 404

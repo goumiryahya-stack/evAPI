@@ -19,6 +19,7 @@ import logging
 import time
 import httpx
 from datetime import datetime, timezone
+from typing import Callable
 
 from sqlalchemy.orm import Session
 from app.core.config import get_settings
@@ -32,6 +33,77 @@ from app.services.scanner.custom_checks.mass_assignment_check import check_mass_
 from app.services.scanner.openapi_parser import OpenApiParserError, parse as parse_openapi_spec
 
 logger = logging.getLogger("evapi.scan_engine")
+
+# Les 8 checks du pipeline OWASP maison, avec leur libellé tel qu'envoyé par
+# le frontend dans ScanCreate.selected_checks (voir scanner-api/src/pages/
+# scans/NewScanPage.jsx — le frontend envoie les libellés français bruts,
+# pas des IDs techniques ; on s'aligne dessus plutôt que d'inventer un
+# nouveau schéma qui demanderait aussi de changer le frontend).
+#
+# Le frontend propose 10 checkboxes mais seulement 8 ont une implémentation
+# réelle ici : "JWT mal configuré" et "Exposition de données" n'ont aucun
+# check backend correspondant — un choix de ces libellés est tracé comme
+# "unavailable" dans checks_report plutôt que silencieusement ignoré.
+CHECK_LABELS = {
+    "HTTPS obligatoire": "_check_https",
+    "En-têtes de sécurité": "_check_security_headers",
+    "CORS": "_check_cors",
+    "Authentification": "_check_auth",
+    "Rate limiting": "_check_rate_limiting",
+    "BOLA": "check_bola",
+    "Injection SQL": "_check_injection",
+    "SSRF": "_check_ssrf",
+}
+# Sélecteurs reconnus mais qui ne pilotent pas ce pipeline (gérés ailleurs) —
+# ne doivent pas être comptés comme "unavailable" s'ils sont présents.
+_NON_PIPELINE_SELECTORS = {"zap"}
+
+
+def _build_check_pipeline() -> list[tuple[str, str, Callable]]:
+    """Construit le pipeline complet (libellé, message de progression, fonction)."""
+    return [
+        ("HTTPS obligatoire",    "🔒 API7  — Vérification HTTPS",             _check_https),
+        ("En-têtes de sécurité", "🔑 API7  — En-têtes de sécurité HTTP",      _check_security_headers),
+        ("CORS",                 "🌐 API7  — Test CORS",                       _check_cors),
+        ("Authentification",     "🔐 API2  — Authentification manquante",      _check_auth),
+        ("Rate limiting",        "⏱️  API4  — Rate limiting",                   _check_rate_limiting),
+        ("BOLA",                 "🔴 API1  — BOLA (accès objet non autorisé)", check_bola),
+        ("Injection SQL",        "💉 API8  — Injection SQL",                   _check_injection),
+        ("SSRF",                 "🤖 API6  — SSRF",                            _check_ssrf),
+    ]
+
+
+def _resolve_checks_report(checks: list[str] | None) -> tuple[list[tuple[str, str, Callable]], dict]:
+    """
+    Filtre le pipeline OWASP selon selected_checks et construit le rapport
+    de traçabilité {requested, executed (prévisionnel), unavailable}.
+
+    IMPORTANT — rétrocompatibilité : `checks` vide ou absent signifie
+    "tout exécuter" (comportement historique, et valeur par défaut envoyée
+    par l'intégration n8n — voir docs/N8N_POSTGRESQL.md). Un filtrage réel
+    ne s'active QUE si l'appelant envoie une liste non vide.
+    """
+    full_pipeline = _build_check_pipeline()
+    requested = list(checks or [])
+
+    if not requested:
+        return full_pipeline, {
+            "requested": [],
+            "executed": [label for label, _, _ in full_pipeline],
+            "unavailable": [],
+        }
+
+    selected = set(requested)
+    filtered = [(label, msg, fn) for label, msg, fn in full_pipeline if label in selected]
+    unavailable = [
+        c for c in requested
+        if c not in CHECK_LABELS and c not in _NON_PIPELINE_SELECTORS
+    ]
+    return filtered, {
+        "requested": requested,
+        "executed": [label for label, _, _ in filtered],
+        "unavailable": unavailable,
+    }
 
 
 # ── Point d'entrée appelé par BackgroundTasks ─────────────────────────────────
@@ -125,22 +197,22 @@ async def _execute_scan(
                 _append_log(db, scan, f"⚠️ Spec OpenAPI ignorée ({exc}) — scan limité à l'URL racine.")
                 db.commit()
 
-        # Phase 3 — Checks OWASP (message, fonction) exécutés sur chaque endpoint cible
-        check_pipeline = [
-            ("🔒 API7  — Vérification HTTPS",             _check_https),
-            ("🔑 API7  — En-têtes de sécurité HTTP",      _check_security_headers),
-            ("🌐 API7  — Test CORS",                       _check_cors),
-            ("🔐 API2  — Authentification manquante",      _check_auth),
-            ("⏱️  API4  — Rate limiting",                   _check_rate_limiting),
-            ("🔴 API1  — BOLA (accès objet non autorisé)", check_bola),
-            ("💉 API8  — Injection SQL",                   _check_injection),
-            ("🤖 API6  — SSRF",                            _check_ssrf),
-        ]
+        # Phase 3 — Checks OWASP (libellé, message, fonction), filtrés par
+        # selected_checks — exécutés sur chaque endpoint cible.
+        check_pipeline, checks_report = _resolve_checks_report(checks)
+        scan.checks_report = json.dumps(checks_report, ensure_ascii=False)
+        if checks_report["unavailable"]:
+            _append_log(
+                db, scan,
+                f"⚠️ Check(s) demandé(s) sans implémentation : "
+                f"{', '.join(checks_report['unavailable'])}.",
+            )
+        db.commit()
 
         total_steps = len(targets) * len(check_pipeline)
         step = 0
         for target_url in targets:
-            for msg, fn in check_pipeline:
+            for check_label, msg, fn in check_pipeline:
                 if _is_cancelled(db, scan_id):
                     return
                 step += 1

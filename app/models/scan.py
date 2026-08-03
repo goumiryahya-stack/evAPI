@@ -116,6 +116,11 @@ class Scan(Base):
     # Chemin relatif du PDF généré (dossier storage/reports/{user_id}/)
     pdf_report_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
+    # Traçabilité des checks (JSON en texte) : {"requested": [...], "executed": [...],
+    # "unavailable": [...]} — "unavailable" = demandé mais aucun check backend
+    # ne correspond (ex: libellés UI sans implémentation réelle).
+    checks_report: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     # ── Timestamps ────────────────────────────────────────────────────────────
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

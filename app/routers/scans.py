@@ -6,6 +6,7 @@ Endpoints de gestion des scans :
   GET    /api/v1/scans              → Lister mes scans
   GET    /api/v1/scans/{id}         → Détail complet d'un scan
   GET    /api/v1/scans/{id}/status  → Polling léger (état + progression)
+  GET    /api/v1/scans/{id}/executed-checks → Traçabilité checks demandés/exécutés
   DELETE /api/v1/scans/{id}         → Annuler un scan en cours
 
 Architecture asynchrone :
@@ -28,6 +29,7 @@ from app.models.scan import Scan, ScanStatus
 from app.models.user import User
 from app.repositories.scan_repository import ScanRepository
 from app.schemas.scan import (
+    ChecksReportResponse,
     ScanCreate,
     ScanListItem,
     ScanResponse,
@@ -172,6 +174,32 @@ def get_scan_status(
     """
     scan = _get_scan_or_404(scan_id, current_user.id, db)
     return _scan_status_response(scan)
+
+
+# ── GET /scans/{id}/executed-checks — Traçabilité des checks ─────────────────
+
+@router.get(
+    "/{scan_id}/executed-checks",
+    response_model=ChecksReportResponse,
+    summary="Checks demandés vs réellement exécutés pour ce scan",
+)
+def get_scan_executed_checks(
+    scan_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """
+    Traçabilité de selected_checks : ce qui a été demandé, ce qui a
+    effectivement tourné, et ce qui a été demandé sans implémentation
+    backend correspondante (ex: libellés UI non encore développés).
+
+    Vide (listes vides) si le scan n'a pas encore atteint la phase des
+    checks OWASP (status PENDING, ou erreur avant cette phase).
+    """
+    scan = _get_scan_or_404(scan_id, current_user.id, db)
+    if not scan.checks_report:
+        return ChecksReportResponse()
+    return ChecksReportResponse(**json.loads(scan.checks_report))
 
 
 # ── GET /scans/{id} — Détail complet ─────────────────────────────────────────

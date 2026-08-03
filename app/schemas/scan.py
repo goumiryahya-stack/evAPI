@@ -164,6 +164,21 @@ class ScanStatusResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class ChecksReportResponse(BaseModel):
+    """
+    Traçabilité des checks pour un scan (GET /scans/{id}/executed-checks).
+
+    - requested : tel qu'envoyé dans ScanCreate.selected_checks (vide = "tous")
+    - executed  : checks du pipeline OWASP réellement lancés
+    - unavailable : libellés demandés sans check backend correspondant
+      (ex: "JWT mal configuré", "Exposition de données" — proposés par
+      l'UI mais non implémentés)
+    """
+    requested: list[str] = Field(default_factory=list)
+    executed: list[str] = Field(default_factory=list)
+    unavailable: list[str] = Field(default_factory=list)
+
+
 class ScanListItem(BaseModel):
     """Version allégée pour la liste des scans (GET /scans)."""
     id: str
