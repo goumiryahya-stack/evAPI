@@ -132,26 +132,14 @@ def test_cancelled_scan_does_not_block_new_scan(client, db_session_factory):
     assert second.status_code == 202
 
 
-@pytest.mark.xfail(
-    reason=(
-        "Limitation connue : le guard fait un check-then-act (SELECT puis "
-        "INSERT, sans verrou/contrainte DB). Sous vraie concurrence "
-        "(threads réels, pas juste asyncio), les deux requêtes passent "
-        "systématiquement la vérification avant que l'une des deux ne "
-        "commite — confirmé reproductible (3/3) en conditions réelles. "
-        "Fix propre : contrainte unique partielle en base "
-        "(owner_id, target_url) WHERE status IN ('pending','running'), "
-        "+ capture d'IntegrityError → 409. Non fait ici : hors périmètre "
-        "de la spec initiale (check-then-act simple), à confirmer avant "
-        "d'ajouter une migration."
-    ),
-    strict=False,
-)
 def test_concurrent_duplicate_requests_only_one_accepted(client):
     """
     Test d'intégration : deux requêtes envoyées quasi simultanément sur la
-    même URL. Documente une limitation réelle plutôt qu'une garantie —
-    voir la raison du xfail ci-dessus.
+    même URL. L'unicité est désormais garantie au niveau base par l'index
+    UNIQUE partiel uq_active_scan_per_target_owner (voir app/models/scan.py) :
+    même si les deux requêtes passent le SELECT applicatif avant qu'aucune
+    ne commite, une seule INSERT peut réussir — l'autre lève IntegrityError,
+    traduite en 409 par le router.
     """
     payload = _scan_payload("https://concurrent.example.com")
     results = []
@@ -227,3 +215,36 @@ def test_executed_checks_404_for_other_users_scan(client, db_session_factory):
     response = client.get(f"/api/v1/scans/{scan_id}/executed-checks")
 
     assert response.status_code == 404
+
+
+# ── GET /scans/{id} — pdf_available (pas de fuite de chemin serveur) ──────────
+
+def test_get_scan_hides_pdf_path_when_no_pdf_generated(client):
+    payload = _scan_payload("https://no-pdf.example.com")
+    scan_id = client.post("/api/v1/scans", json=payload).json()["id"]
+
+    response = client.get(f"/api/v1/scans/{scan_id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert "pdf_report_path" not in body
+    assert body["pdf_available"] is False
+
+
+def test_get_scan_exposes_pdf_available_true_without_leaking_path(client, db_session_factory):
+    payload = _scan_payload("https://has-pdf.example.com")
+    scan_id = client.post("/api/v1/scans", json=payload).json()["id"]
+
+    db = db_session_factory()
+    from app.models.scan import Scan
+    scan = db.query(Scan).filter(Scan.id == scan_id).first()
+    scan.pdf_report_path = "some-user-id/rapport_abcd1234_20260730.pdf"
+    db.commit()
+    db.close()
+
+    response = client.get(f"/api/v1/scans/{scan_id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert "pdf_report_path" not in body
+    assert body["pdf_available"] is True

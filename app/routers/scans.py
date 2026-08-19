@@ -21,6 +21,7 @@ Architecture asynchrone :
 
 import json
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -89,14 +90,24 @@ def create_scan(
         openapi_spec_path = str(resolved)
 
     # 1. Créer l'entrée Scan en base avec status=PENDING
-    new_scan = scan_repo.create(
-        target_url=scan_data.target_url,
-        scan_type=scan_data.scan_type,
-        status=ScanStatus.PENDING,
-        progress=0,
-        scan_logs=json.dumps(["Scan créé, en attente d'exécution..."]),
-        owner_id=current_user.id,
-    )
+    # Le SELECT ci-dessus (étape 0) couvre le cas normal ; l'index UNIQUE
+    # partiel en base (uq_active_scan_per_target_owner) couvre le cas de
+    # course entre deux requêtes simultanées — IntegrityError → 409.
+    try:
+        new_scan = scan_repo.create(
+            target_url=scan_data.target_url,
+            scan_type=scan_data.scan_type,
+            status=ScanStatus.PENDING,
+            progress=0,
+            scan_logs=json.dumps(["Scan créé, en attente d'exécution..."]),
+            owner_id=current_user.id,
+        )
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Un scan est déjà en cours sur {scan_data.target_url}.",
+        )
 
     # 2. Planifier le moteur de scan en arrière-plan
     # IMPORTANT : on passe l'ID (pas l'objet ORM) car la session DB

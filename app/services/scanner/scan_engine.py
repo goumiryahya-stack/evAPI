@@ -6,7 +6,8 @@ Exécuté en arrière-plan via FastAPI BackgroundTasks.
 
 OWASP API Security Top 10 (2023) ciblé :
   API1  BOLA — Broken Object Level Authorization
-  API2  Broken Authentication
+  API2  Broken Authentication (dont JWT mal configuré)
+  API3  Broken Object Property Level Authorization (exposition de données)
   API4  Unrestricted Resource Consumption (Rate Limit)
   API6  SSRF
   API7  Security Misconfiguration (Headers, CORS, HTTPS)
@@ -34,16 +35,15 @@ from app.services.scanner.openapi_parser import OpenApiParserError, parse as par
 
 logger = logging.getLogger("evapi.scan_engine")
 
-# Les 8 checks du pipeline OWASP maison, avec leur libellé tel qu'envoyé par
+# Les 10 checks du pipeline OWASP maison, avec leur libellé tel qu'envoyé par
 # le frontend dans ScanCreate.selected_checks (voir scanner-api/src/pages/
 # scans/NewScanPage.jsx — le frontend envoie les libellés français bruts,
 # pas des IDs techniques ; on s'aligne dessus plutôt que d'inventer un
 # nouveau schéma qui demanderait aussi de changer le frontend).
 #
-# Le frontend propose 10 checkboxes mais seulement 8 ont une implémentation
-# réelle ici : "JWT mal configuré" et "Exposition de données" n'ont aucun
-# check backend correspondant — un choix de ces libellés est tracé comme
-# "unavailable" dans checks_report plutôt que silencieusement ignoré.
+# Le frontend propose 10 checkboxes, toutes désormais implémentées ici.
+# Un libellé inconnu (ex: envoyé par une version future du frontend) serait
+# tracé comme "unavailable" dans checks_report plutôt que silencieusement ignoré.
 CHECK_LABELS = {
     "HTTPS obligatoire": "_check_https",
     "En-têtes de sécurité": "_check_security_headers",
@@ -53,6 +53,8 @@ CHECK_LABELS = {
     "BOLA": "check_bola",
     "Injection SQL": "_check_injection",
     "SSRF": "_check_ssrf",
+    "JWT mal configuré": "_check_jwt_misconfiguration",
+    "Exposition de données": "_check_data_exposure",
 }
 # Sélecteurs reconnus mais qui ne pilotent pas ce pipeline (gérés ailleurs) —
 # ne doivent pas être comptés comme "unavailable" s'ils sont présents.
@@ -70,6 +72,8 @@ def _build_check_pipeline() -> list[tuple[str, str, Callable]]:
         ("BOLA",                 "🔴 API1  — BOLA (accès objet non autorisé)", check_bola),
         ("Injection SQL",        "💉 API8  — Injection SQL",                   _check_injection),
         ("SSRF",                 "🤖 API6  — SSRF",                            _check_ssrf),
+        ("JWT mal configuré",    "🎫 API2  — JWT mal configuré",              _check_jwt_misconfiguration),
+        ("Exposition de données","📂 API3  — Exposition de données",          _check_data_exposure),
     ]
 
 
@@ -533,6 +537,138 @@ async def _check_ssrf(url: str) -> dict | None:
                         "recommendation": "Valider et filtrer les URLs en entrée. Bloquer les requêtes vers 169.254.x.x, 10.x.x.x, 172.16.x.x, 192.168.x.x.",
                         "http_snippet": f"GET {url}?url={payload}\n→ Réponse après {r.elapsed.total_seconds():.1f}s",
                     }
+    except Exception:
+        pass
+    return None
+
+
+async def _check_jwt_misconfiguration(url: str) -> dict | None:
+    """API2 — JWT mal configuré (accepte alg:none ou signature invalide).
+
+    Deux tests concrets et non destructifs :
+      1. Envoi d'un JWT forgé avec l'algorithme "none" (aucune signature) —
+         une API correctement configurée doit le rejeter (401/403).
+      2. Envoi d'un JWT à signature bidon — même exigence de rejet.
+    Si l'un de ces tokens invalides est accepté (2xx) sur un endpoint qui
+    exige normalement une authentification, l'API valide mal ses JWT.
+    """
+    # JWT avec alg:none — header {"alg":"none","typ":"JWT"}, payload {"sub":"admin","role":"admin"}
+    # (base64url, sans signature) — un token que toute lib correcte doit refuser.
+    jwt_alg_none = (
+        "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0."
+        "eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJhZG1pbiJ9."
+    )
+    # JWT structurellement valide mais signé avec une clé bidon.
+    jwt_bad_sig = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJhZG1pbiJ9."
+        "ZmFrZV9zaWduYXR1cmVfbm90X3ZhbGlk"
+    )
+    # Endpoints susceptibles d'exiger une authentification.
+    protected_paths = ["/api/v1/users/me", "/api/me", "/me", "/api/v1/account", "/profile"]
+
+    try:
+        async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
+            for forged_token, token_desc in ((jwt_alg_none, "alg:none"), (jwt_bad_sig, "signature invalide")):
+                for path in protected_paths:
+                    r = await client.get(
+                        url.rstrip("/") + path,
+                        headers={"Authorization": f"Bearer {forged_token}"},
+                    )
+                    if 200 <= r.status_code < 300:
+                        return {
+                            "owasp_category": "API2:2023",
+                            "title": "JWT mal configuré — token invalide accepté",
+                            "severity": SeverityLevel.HIGH,
+                            "endpoint": f"GET {path}",
+                            "description": (
+                                f"L'endpoint {path} a accepté un JWT invalide ({token_desc}) et "
+                                f"retourné HTTP {r.status_code}. Un attaquant peut forger un token "
+                                "arbitraire (rôle admin, autre utilisateur) sans connaître la clé secrète."
+                            ),
+                            "recommendation": (
+                                "Rejeter explicitement l'algorithme 'none'. Fixer la liste des "
+                                "algorithmes acceptés côté serveur (ex: algorithms=['HS256']). "
+                                "Toujours vérifier la signature avant de faire confiance au payload."
+                            ),
+                            "http_snippet": (
+                                f"GET {url}{path}\n"
+                                f"Authorization: Bearer <JWT {token_desc}>\n"
+                                f"→ HTTP {r.status_code} (devrait être 401/403)"
+                            ),
+                        }
+    except Exception:
+        pass
+    return None
+
+
+async def _check_data_exposure(url: str) -> dict | None:
+    """API3 — Exposition de données sensibles dans les réponses.
+
+    Cherche dans le corps et les en-têtes de la réponse des indices de fuite :
+      - stack traces / erreurs serveur détaillées (aide un attaquant)
+      - secrets en clair (mot de passe, clé API, token) dans le JSON
+    Détection par motifs, volontairement conservatrice pour limiter les faux
+    positifs (on exige des marqueurs sans ambiguïté).
+    """
+    # Marqueurs de stack trace / erreur serveur (fragments techniques rares dans une réponse saine).
+    stacktrace_markers = [
+        "traceback (most recent call last)",
+        "at java.", "at org.springframework",
+        "system.nullreferenceexception",
+        "cannot read property", "referenceerror:",
+        "/var/www/", "c:\\\\inetpub", "stack trace:",
+    ]
+    # Champs sensibles exposés en clair dans un JSON.
+    secret_markers = [
+        '"password":', '"passwd":', '"secret":',
+        '"api_key":', '"apikey":', '"private_key":',
+        '"aws_secret_access_key":', '"access_token":',
+    ]
+    try:
+        async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
+            r = await client.get(url)
+            body_lower = r.text.lower()
+
+            found_stacktrace = next((m for m in stacktrace_markers if m in body_lower), None)
+            if found_stacktrace:
+                return {
+                    "owasp_category": "API3:2023",
+                    "title": "Exposition de données — trace d'erreur serveur",
+                    "severity": SeverityLevel.MEDIUM,
+                    "endpoint": url,
+                    "description": (
+                        "La réponse contient une trace d'erreur technique détaillée "
+                        f"(marqueur détecté : « {found_stacktrace} »). Ces informations "
+                        "révèlent la stack technique, les chemins internes et facilitent "
+                        "le travail d'un attaquant."
+                    ),
+                    "recommendation": (
+                        "Désactiver le mode debug en production. Retourner des messages "
+                        "d'erreur génériques (ex: 'Internal Server Error') sans détails "
+                        "techniques. Logger les traces côté serveur uniquement."
+                    ),
+                    "http_snippet": f"GET {url}\n→ Réponse contient une stack trace ({found_stacktrace})",
+                }
+
+            found_secret = next((m for m in secret_markers if m in body_lower), None)
+            if found_secret:
+                return {
+                    "owasp_category": "API3:2023",
+                    "title": "Exposition de données — secret en clair dans la réponse",
+                    "severity": SeverityLevel.HIGH,
+                    "endpoint": url,
+                    "description": (
+                        f"La réponse expose un champ sensible en clair (marqueur : « {found_secret} »). "
+                        "Les secrets et mots de passe ne doivent jamais transiter dans les réponses API."
+                    ),
+                    "recommendation": (
+                        "Ne jamais sérialiser les champs sensibles (mot de passe, clé, token) "
+                        "dans les réponses. Utiliser des schémas de sortie (DTO/response models) "
+                        "qui excluent explicitement ces champs."
+                    ),
+                    "http_snippet": f"GET {url}\n→ Réponse contient un champ sensible ({found_secret})",
+                }
     except Exception:
         pass
     return None

@@ -12,6 +12,8 @@ Sécurité :
   - Email unique vérifié avant insertion
 """
 
+import hmac
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
@@ -111,7 +113,11 @@ def login(credentials: LoginRequest, db: Session = Depends(get_db)):
     if stored.startswith("$2"):
         password_ok = verify_password(credentials.password, stored)
     else:
-        password_ok = credentials.password == stored
+        # Chemin legacy (compte antérieur au hachage bcrypt systématique) :
+        # comparaison en temps constant pour éviter qu'un attaquant ne
+        # devine le mot de passe caractère par caractère via le temps de
+        # réponse (== s'arrête au premier caractère différent).
+        password_ok = hmac.compare_digest(credentials.password, stored)
         if password_ok:
             users.update_hashed_password(user, hash_password(credentials.password))
 

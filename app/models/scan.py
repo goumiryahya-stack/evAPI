@@ -17,7 +17,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     DateTime, Enum, Float, ForeignKey,
-    Integer, String, Text, func,
+    Index, Integer, String, Text, func, text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -81,6 +81,27 @@ class Scan(Base):
     """
 
     __tablename__ = "scans"
+
+    # Empêche PHYSIQUEMENT deux scans actifs (PENDING/RUNNING) sur la même
+    # cible pour le même utilisateur — filet de sécurité au niveau base pour
+    # le guard anti-doublon applicatif (check-then-insert) du router, qui
+    # seul n'est pas à l'abri d'une race condition entre deux requêtes
+    # simultanées. Un scan terminé (COMPLETED/CANCELLED/ERROR) ne bloque
+    # jamais un nouveau scan : l'index ne porte que sur les statuts actifs.
+    # sqlite_where est nécessaire en plus de postgresql_where : sans lui,
+    # sous SQLite (utilisé par les tests), l'index devient un unique NON
+    # filtré (aucune valeur par défaut), ce qui bloquerait à tort deux scans
+    # terminés sur la même URL.
+    __table_args__ = (
+        Index(
+            "uq_active_scan_per_target_owner",
+            "target_url",
+            "owner_id",
+            unique=True,
+            postgresql_where=text("status IN ('PENDING', 'RUNNING')"),
+            sqlite_where=text("status IN ('PENDING', 'RUNNING')"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(
         String(36),

@@ -14,7 +14,7 @@ et garantit une validation stricte des entrées.
 
 from datetime import datetime
 from typing import Optional
-from pydantic import BaseModel, HttpUrl, Field, field_validator
+from pydantic import BaseModel, HttpUrl, Field, computed_field, field_validator
 
 from app.models.scan import ScanStatus, ScanType, SeverityLevel
 
@@ -139,13 +139,26 @@ class ScanResponse(BaseModel):
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
     owner_id: str
-    pdf_report_path: Optional[str] = None
+
+    # exclude=True : on lit pdf_report_path depuis l'objet ORM (via
+    # from_attributes) pour calculer pdf_available ci-dessous, mais on ne
+    # le sérialise JAMAIS dans la réponse JSON — c'est un chemin de fichier
+    # absolu côté serveur (fuite d'infrastructure, API3:2023). Le
+    # téléchargement passe par l'endpoint dédié GET /files/reports/{id}/pdf
+    # qui résout ce chemin côté serveur, jamais depuis une valeur cliente.
+    pdf_report_path: Optional[str] = Field(default=None, exclude=True)
 
     # Inclus seulement si le scan est terminé (lazily populated)
     vulnerabilities: list[VulnerabilityResponse] = []
     report: Optional[ReportResponse] = None
 
     model_config = {"from_attributes": True}
+
+    @computed_field
+    @property
+    def pdf_available(self) -> bool:
+        """Indique si un rapport PDF a été généré pour ce scan."""
+        return bool(self.pdf_report_path)
 
 
 class ScanStatusResponse(BaseModel):
